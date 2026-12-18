@@ -3,7 +3,11 @@ import json
 import math
 import os
 import random
+import shutil
+import subprocess
 import sys
+import tempfile
+import wave
 
 import pygame
 
@@ -98,45 +102,71 @@ def save_highscore(value):
 
 
 def make_tone(freq=440.0, dur=0.08, vol=0.35, wave="square", slide_to=None):
-    try:
-        rate = 22050
-        n = max(1, int(rate * dur))
-        buf = array.array("h", [0] * n)
-        for i in range(n):
-            t = i / rate
-            f = freq if slide_to is None else freq + (slide_to - freq) * (i / n)
-            s = math.sin(2 * math.pi * f * t)
-            v = 1.0 if s >= 0 else -1.0 if wave == "square" else s
-            env = min(1.0, i / (rate * 0.005), (n - i) / (rate * 0.01))
-            buf[i] = int(v * vol * 32767 * max(0.0, env))
-        return pygame.mixer.Sound(buffer=buf.tobytes())
-    except Exception:
-        return None
+    rate = 22050
+    n = max(1, int(rate * dur))
+    buf = array.array("h", [0] * n)
+    for i in range(n):
+        t = i / rate
+        f = freq if slide_to is None else freq + (slide_to - freq) * (i / n)
+        s = math.sin(2 * math.pi * f * t)
+        v = 1.0 if s >= 0 else -1.0 if wave == "square" else s
+        env = min(1.0, i / (rate * 0.005), (n - i) / (rate * 0.01))
+        buf[i] = int(v * vol * 32767 * max(0.0, env))
+    return buf.tobytes(), rate
 
 
 class Sounds:
+    """Классические звуки Пакмана: синтез чистым Python + воспроизведение
+    через системный плеер (pw-play/aplay/paplay — что найдётся).
+    shortcut: без pygame.mixer (его нет в системной сборке pygame);
+    при появлении полного pygame можно вернуть mixer-бэкенд."""
+
+    PLAYERS = ("pw-play", "aplay", "paplay")
+
     def __init__(self):
         self.enabled = False
-        try:
-            pygame.mixer.init()
-            self.eat = make_tone(520, 0.06, 0.25, "square", 760)
-            self.power = make_tone(300, 0.35, 0.3, "sine", 1200)
-            self.ghost_eaten = make_tone(900, 0.18, 0.3, "square", 200)
-            self.death = make_tone(400, 0.5, 0.35, "sine", 80)
-            self.win = make_tone(660, 0.12, 0.3, "square", 990)
-            self.enabled = True
-        except Exception:
-            self.enabled = False
+        self._eat_flip = False
+        self._player = next((p for p in self.PLAYERS if shutil.which(p)), None)
+        if not self._player:
+            return
+        self._dir = tempfile.mkdtemp(prefix="pacman_snd_")
+        tones = {
+            "eat_a": make_tone(520, 0.06, 0.25, "square", 760),   # классическое «ва»
+            "eat_b": make_tone(760, 0.06, 0.25, "square", 520),   # классическое «ка»
+            "power": make_tone(300, 0.35, 0.3, "sine", 1200),
+            "ghost_eaten": make_tone(900, 0.18, 0.3, "square", 200),
+            "death": make_tone(400, 0.5, 0.35, "sine", 80),
+            "win": make_tone(660, 0.12, 0.3, "square", 990),
+        }
+        self._files = {}
+        for name, (data, rate) in tones.items():
+            path = os.path.join(self._dir, name + ".wav")
+            with wave.open(path, "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(rate)
+                w.writeframes(data)
+            self._files[name] = path
+        self.enabled = True
 
     def play(self, name):
         if not self.enabled:
             return
-        snd = getattr(self, name, None)
-        if snd is not None:
-            try:
-                snd.play()
-            except Exception:
-                pass
+        if name == "eat":
+            # классическое вука-вука: чередуем два тона на каждую точку
+            self._eat_flip = not self._eat_flip
+            name = "eat_a" if self._eat_flip else "eat_b"
+        path = self._files.get(name)
+        if not path:
+            return
+        try:
+            subprocess.Popen(
+                [self._player, path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
 
 
 def cell_center(col, row):
